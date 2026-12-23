@@ -2,7 +2,7 @@
 .env.*
 !.env.example
 bin/
-server
+/server
 coverage.out
 web/node_modules/
 web/dist/
