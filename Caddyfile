@@ -1,0 +1,10 @@
+{$APP_DOMAIN:localhost} {
+	@notSSE {
+		not path /api/orders/*/track
+	}
+	encode @notSSE zstd gzip
+
+	reverse_proxy app:8080 {
+		flush_interval -1
+	}
+}
