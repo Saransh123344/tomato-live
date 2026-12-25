@@ -7,12 +7,19 @@ const NUM_RESTAURANTS = Number(process.env.NUM_RESTAURANTS || 10);
 const NUM_CUSTOMERS = Number(process.env.NUM_CUSTOMERS || 50);
 const NUM_ORDERS = Number(process.env.NUM_ORDERS || 300);
 
-async function req(path, opts = {}) {
-  const res = await fetch(BASE + path, opts);
-  const text = await res.text();
-  let json;
-  try { json = JSON.parse(text); } catch { json = text; }
-  return { status: res.status, json };
+async function req(path, opts = {}, retries = 2) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const res = await fetch(BASE + path, opts);
+      const text = await res.text();
+      let json;
+      try { json = JSON.parse(text); } catch { json = text; }
+      return { status: res.status, json };
+    } catch (err) {
+      if (attempt >= retries) throw err;
+      await sleep(250 * (attempt + 1));
+    }
+  }
 }
 
 function sign(rawBody) {

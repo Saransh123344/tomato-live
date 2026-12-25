@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Tomato Live API
-  version: 0.3.0
+  version: 0.4.0
   description: Real-time food delivery dispatch, live tracking, payments, and AI support API.
 servers:
   - url: /
@@ -213,3 +213,36 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: Offer accepted and rider assigned }
+    /api/orders/{id}/track:
+    get:
+      summary: Real-time SSE tracking stream (rider coordinates, status, and live ETA)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: text/event-stream }
+  /api/support/ask:
+    post:
+      summary: Grounded AI support chat powered by live order tools and delay classifier
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                order_id: { type: string, example: "ord_123" }
+                question: { type: string, example: "Where is my order and why is it late?" }
+      responses:
+        "200": { description: Grounded support response }
+  /api/ops/delays:
+    get:
+      summary: Ops delay reason breakdown for active orders (admin only)
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200": { description: Delay classification summary }

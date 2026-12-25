@@ -142,3 +142,11 @@ func (s *Service) SweepOffline(ctx context.Context) error {
 	_, err = pipe.Exec(ctx)
 	return err
 }
+// GetRiderLocation fetches the rider's latest coordinates from Redis GEO.
+func (s *Service) GetRiderLocation(ctx context.Context, riderID string) (lat, lng float64, ok bool) {
+	pos, err := s.rdb.GeoPos(ctx, auth.RedisKeyRidersGeo, riderID).Result()
+	if err != nil || len(pos) == 0 || pos[0] == nil {
+		return 0, 0, false
+	}
+	return pos[0].Latitude, pos[0].Longitude, true
+}

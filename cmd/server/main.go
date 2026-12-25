@@ -21,11 +21,13 @@ import (
 	"github.com/pressly/goose/v3"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/Saransh123344/tomato-live/internal/ai"
 	"github.com/Saransh123344/tomato-live/internal/auth"
 	"github.com/Saransh123344/tomato-live/internal/dispatch"
 	"github.com/Saransh123344/tomato-live/internal/location"
 	"github.com/Saransh123344/tomato-live/internal/order"
 	"github.com/Saransh123344/tomato-live/internal/payment"
+	"github.com/Saransh123344/tomato-live/internal/realtime"
 )
 
 func main() {
@@ -43,6 +45,8 @@ func main() {
 	openapiPath := envOr("OPENAPI_PATH", "./openapi.yaml")
 	jwtSecret := envOr("JWT_SECRET", "dev-only-jwt-secret-change-me")
 	webhookSecret := envOr("WEBHOOK_SECRET", "whsec_aiopen_r2_test")
+	geminiKey := os.Getenv("GEMINI_API_KEY")
+	geminiModel := envOr("GEMINI_MODEL", "gemini-2.5-flash")
 	evalEnabled := strings.EqualFold(os.Getenv("EVAL_ENABLED"), "true")
 
 	if err := runMigrations(dbURL, migrationsDir); err != nil {
@@ -72,13 +76,23 @@ func main() {
 
 	jwtMgr := auth.NewJWTManager(jwtSecret)
 	authHandler := auth.NewHandler(pool, rdb, jwtMgr, evalEnabled)
-	orderHandler := order.NewHandler(pool, nil)
 	paymentHandler := payment.NewHandler(pool, webhookSecret)
-	locationSvc := location.NewService(rdb, nil)
+
+	// Wire realtime hub hooks across location, order, and dispatch.
+	var rtHub *realtime.Hub
+	locationSvc := location.NewService(rdb, func(riderID string, lat, lng float64) {
+		if rtHub != nil {
+			rtHub.OnRiderPing(riderID, lat, lng)
+		}
+	})
 	locationSvc.StartSweeper(ctx)
 
-	dispatchSvc := dispatch.NewService(pool, locationSvc, nil)
+	rtHub = realtime.NewHub(pool, locationSvc)
+	orderHandler := order.NewHandler(pool, rtHub.OnOrderStatus)
+	dispatchSvc := dispatch.NewService(pool, locationSvc, rtHub.OnRiderAssigned)
 	dispatchSvc.StartWorkers(ctx)
+
+	aiSvc := ai.NewService(pool, rtHub, geminiKey, geminiModel)
 
 	healthCheck := func(reqCtx context.Context) error {
 		checkCtx, cancel := context.WithTimeout(reqCtx, 2*time.Second)
@@ -91,7 +105,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           newRouter(healthCheck, jwtMgr, authHandler, orderHandler, paymentHandler, locationSvc, dispatchSvc, webDist, openapiPath),
+		Handler:           newRouter(healthCheck, jwtMgr, authHandler, orderHandler, paymentHandler, locationSvc, dispatchSvc, rtHub, aiSvc, webDist, openapiPath),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      0,
 		IdleTimeout:       60 * time.Second,
@@ -167,6 +181,8 @@ func newRouter(
 	paymentHandler *payment.Handler,
 	locationSvc *location.Service,
 	dispatchSvc *dispatch.Service,
+	rtHub *realtime.Hub,
+	aiSvc *ai.Service,
 	webDist string,
 	openapiPath string,
 ) http.Handler {
@@ -221,12 +237,19 @@ func newRouter(
 					r.Get("/orders/{id}", orderHandler.Get)
 					r.Post("/orders/{id}/status", orderHandler.UpdateStatus)
 				}
+				if rtHub != nil {
+					r.Get("/orders/{id}/track", rtHub.TrackOrder)
+				}
 				if locationSvc != nil {
 					r.With(auth.RequireSelfRider).Post("/riders/{id}/location", locationSvc.UpdateLocation)
 				}
 				if dispatchSvc != nil {
 					r.With(auth.RequireSelfRider).Get("/riders/{id}/offers", dispatchSvc.ListRiderOffers)
 					r.With(auth.RequireSelfRider).Post("/riders/{id}/offers/{offerId}/accept", dispatchSvc.AcceptOffer)
+				}
+				if aiSvc != nil {
+					r.Post("/support/ask", aiSvc.AskSupport)
+					r.With(auth.RequireRoles(auth.RoleAdmin)).Get("/ops/delays", aiSvc.OpsDelays)
 				}
 			})
 		}

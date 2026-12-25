@@ -200,12 +200,12 @@ func (s *Service) handleDispatch(ctx context.Context, tx pgx.Tx, jobID int64, or
 	rows.Close()
 
 	// Find nearest online riders in Redis GEO (expand radius 10 km -> 50 km if needed).
-	candidates, err := s.loc.NearestRiders(ctx, restLat, restLng, 10, 50)
+	candidates, err := s.loc.NearestRiders(ctx, restLat, restLng, 10, 250)
 	if err != nil {
 		return err
 	}
 	if len(candidates) == 0 {
-		candidates, err = s.loc.NearestRiders(ctx, restLat, restLng, 50, 50)
+		candidates, err = s.loc.NearestRiders(ctx, restLat, restLng, 50, 250)
 		if err != nil {
 			return err
 		}
