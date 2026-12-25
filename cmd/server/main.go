@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -16,7 +17,11 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
 	"github.com/redis/go-redis/v9"
+
+	"github.com/Saransh123344/tomato-live/internal/auth"
 )
 
 func main() {
@@ -30,6 +35,15 @@ func main() {
 	dbURL := os.Getenv("DATABASE_URL")
 	redisAddr := envOr("REDIS_ADDR", "localhost:6379")
 	webDist := envOr("WEB_DIST_DIR", "./web/dist")
+	migrationsDir := envOr("MIGRATIONS_DIR", "./migrations")
+	openapiPath := envOr("OPENAPI_PATH", "./openapi.yaml")
+	jwtSecret := envOr("JWT_SECRET", "dev-only-jwt-secret-change-me")
+	evalEnabled := strings.EqualFold(os.Getenv("EVAL_ENABLED"), "true")
+
+	if err := runMigrations(dbURL, migrationsDir); err != nil {
+		logger.Error("migrations failed", "err", err)
+		os.Exit(1)
+	}
 
 	pool, err := newDBPool(ctx, dbURL)
 	if err != nil {
@@ -38,6 +52,11 @@ func main() {
 	}
 	defer pool.Close()
 
+	if err := auth.SeedDemoUsers(ctx, pool); err != nil {
+		logger.Error("seed demo users failed", "err", err)
+		os.Exit(1)
+	}
+
 	rdb := redis.NewClient(&redis.Options{
 		Addr:         redisAddr,
 		DialTimeout:  3 * time.Second,
@@ -45,6 +64,9 @@ func main() {
 		WriteTimeout: 2 * time.Second,
 	})
 	defer rdb.Close()
+
+	jwtMgr := auth.NewJWTManager(jwtSecret)
+	authHandler := auth.NewHandler(pool, rdb, jwtMgr, evalEnabled)
 
 	healthCheck := func(reqCtx context.Context) error {
 		checkCtx, cancel := context.WithTimeout(reqCtx, 2*time.Second)
@@ -57,16 +79,15 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           newRouter(healthCheck, webDist),
+		Handler:           newRouter(healthCheck, jwtMgr, authHandler, webDist, openapiPath),
 		ReadHeaderTimeout: 5 * time.Second,
-		// Keep WriteTimeout at 0 so long-lived SSE connections on /api/orders/:id/track stay open.
-		WriteTimeout: 0,
-		IdleTimeout:  60 * time.Second,
+		WriteTimeout:      0, // keep 0 for long-lived SSE streams
+		IdleTimeout:       60 * time.Second,
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("server listening", "addr", srv.Addr)
+		logger.Info("server listening", "addr", srv.Addr, "eval_enabled", evalEnabled)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -85,6 +106,21 @@ func main() {
 	}
 }
 
+func runMigrations(dbURL, dir string) error {
+	if dbURL == "" {
+		return errors.New("DATABASE_URL is required")
+	}
+	db, err := sql.Open("pgx", dbURL)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if err := goose.SetDialect("postgres"); err != nil {
+		return err
+	}
+	return goose.Up(db, dir)
+}
+
 func newDBPool(ctx context.Context, dbURL string) (*pgxpool.Pool, error) {
 	if dbURL == "" {
 		return nil, errors.New("DATABASE_URL is required")
@@ -93,7 +129,6 @@ func newDBPool(ctx context.Context, dbURL string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Sized for Azure B1s (1 GB RAM) and Postgres max_connections=50.
 	cfg.MaxConns = 15
 	cfg.MinConns = 2
 	cfg.MaxConnLifetime = 30 * time.Minute
@@ -112,7 +147,13 @@ func newDBPool(ctx context.Context, dbURL string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-func newRouter(healthCheck func(context.Context) error, webDist string) http.Handler {
+func newRouter(
+	healthCheck func(context.Context) error,
+	jwtMgr *auth.JWTManager,
+	authHandler *auth.Handler,
+	webDist string,
+	openapiPath string,
+) http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
@@ -129,21 +170,34 @@ func newRouter(healthCheck func(context.Context) error, webDist string) http.Han
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	})
 
-	// API routes (Phases 1–4) mount here.
-	// In-process wiring reminder:
-	// - Order API & Location ingest publish updates to internal/realtime (SSE hub).
-	// - AI support (internal/ai) queries Postgres & Redis directly, scoped to JWT user_id.
+	r.Get("/openapi.yaml", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/yaml")
+		http.ServeFile(w, req, openapiPath)
+	})
+
+	r.Get("/docs", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Tomato Live API Docs</title>
+<link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css"/></head>
+<body><div id="swagger-ui"></div>
+<script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+<script>SwaggerUIBundle({url:'/openapi.yaml',dom_id:'#swagger-ui'});</script></body></html>`))
+	})
+
 	r.Route("/api", func(r chi.Router) {
-		r.NotFound(func(w http.ResponseWriter, req *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusNotFound)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"error": map[string]any{
-					"code":    "NOT_FOUND",
-					"message": "route not found",
-					"details": map[string]any{},
-				},
+		if authHandler != nil {
+			r.Post("/auth/register", authHandler.Register)
+			r.Post("/auth/login", authHandler.Login)
+			r.Post("/eval/actors", authHandler.EvalActors)
+
+			r.Group(func(r chi.Router) {
+				r.Use(jwtMgr.Authenticate)
+				r.Get("/auth/me", authHandler.Me)
 			})
+		}
+
+		r.NotFound(func(w http.ResponseWriter, req *http.Request) {
+			auth.WriteError(w, http.StatusNotFound, "NOT_FOUND", "route not found", nil)
 		})
 	})
 

@@ -1,0 +1,50 @@
+openapi: 3.0.3
+info:
+  title: Tomato Live API
+  version: 0.1.0
+  description: Real-time food delivery dispatch, live tracking, payments, and AI support API.
+servers:
+  - url: /
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+            details: { type: object }
+paths:
+  /healthz:
+    get:
+      summary: Health check
+      responses:
+        "200": { description: Service healthy }
+  /api/auth/register:
+    post:
+      summary: Register user (customer, restaurant, rider, admin)
+      responses:
+        "201": { description: User created with JWT }
+  /api/auth/login:
+    post:
+      summary: Login with email and password
+      responses:
+        "200": { description: JWT returned }
+  /api/auth/me:
+    get:
+      summary: Current authenticated user
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200": { description: Authenticated claims }
+  /api/eval/actors:
+    post:
+      summary: Bulk create test actors (requires EVAL_ENABLED=true)
+      responses:
+        "200": { description: Actors and JWTs }

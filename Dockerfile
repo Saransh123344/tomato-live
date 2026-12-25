@@ -20,6 +20,7 @@ WORKDIR /app
 COPY --from=go-builder /out/server /app/server
 COPY --from=web-builder /src/web/dist /app/web/dist
 COPY migrations/ /app/migrations/
+COPY openapi.yaml /app/openapi.yaml
 USER app
 EXPOSE 8080
 ENTRYPOINT ["/app/server"]
