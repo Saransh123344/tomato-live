@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Tomato Live API
-  version: 0.1.0
+  version: 0.3.0
   description: Real-time food delivery dispatch, live tracking, payments, and AI support API.
 servers:
   - url: /
@@ -30,11 +30,33 @@ paths:
   /api/auth/register:
     post:
       summary: Register user (customer, restaurant, rider, admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, name, role]
+              properties:
+                email: { type: string, example: "alice@tomato.live" }
+                password: { type: string, example: "secret123" }
+                name: { type: string, example: "Alice" }
+                role: { type: string, enum: [customer, restaurant, rider, admin], example: "customer" }
       responses:
         "201": { description: User created with JWT }
   /api/auth/login:
     post:
       summary: Login with email and password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, example: "customer@tomato.live" }
+                password: { type: string, example: "demo1234" }
       responses:
         "200": { description: JWT returned }
   /api/auth/me:
@@ -46,35 +68,148 @@ paths:
   /api/eval/actors:
     post:
       summary: Bulk create test actors (requires EVAL_ENABLED=true)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                riders: { type: integer, example: 2 }
+                restaurants: { type: integer, example: 1 }
+                customers: { type: integer, example: 1 }
+                rider_capacity: { type: integer, example: 2 }
+                near:
+                  type: object
+                  properties:
+                    lat: { type: number, example: 28.6139 }
+                    lng: { type: number, example: 77.2090 }
       responses:
         "200": { description: Actors and JWTs }
   /api/orders:
     post:
       summary: Create order (requires Idempotency-Key header)
       security: [{ bearerAuth: [] }]
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, example: "order-key-001" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [restaurant_id]
+              properties:
+                restaurant_id: { type: string, example: "demo_restaurant_1" }
+                drop_lat: { type: number, example: 28.6180 }
+                drop_lng: { type: number, example: 77.2140 }
       responses:
         "201": { description: Order created }
   /api/orders/{id}:
     get:
       summary: Get order by ID
       security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
       responses:
         "200": { description: Order details }
   /api/orders/{id}/status:
     post:
-      summary: Transition order status (PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED / CANCELLED)
+      summary: Transition order status
       security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED]
+                  example: "ACCEPTED"
       responses:
         "200": { description: Updated order }
   /api/payments/webhook:
     post:
       summary: Signed payment provider webhook (HMAC-SHA256 in X-Signature)
+      parameters:
+        - in: header
+          name: X-Signature
+          required: true
+          schema: { type: string, example: "t=1700000000,v1=<hex>" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                id: { type: string, example: "evt_001" }
+                type: { type: string, example: "payment.succeeded" }
+                data:
+                  type: object
+                  properties:
+                    order_id: { type: string, example: "ord_123" }
+                    amount: { type: integer, example: 24900 }
       responses:
         "200": { description: Webhook processed }
   /api/riders/{id}/location:
     post:
       summary: Ingest rider GPS ping into Redis GEO
       security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lat, lng]
+              properties:
+                lat: { type: number, example: 28.6145 }
+                lng: { type: number, example: 77.2095 }
       responses:
         "200": { description: Location updated }
-
+    /api/riders/{id}/offers:
+    get:
+      summary: List active pending dispatch offers for a rider
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Pending offers }
+  /api/riders/{id}/offers/{offerId}/accept:
+    post:
+      summary: Accept a pending dispatch offer (idempotent; 409 if expired)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+        - in: path
+          name: offerId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Offer accepted and rider assigned }

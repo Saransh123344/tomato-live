@@ -22,6 +22,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Saransh123344/tomato-live/internal/auth"
+	"github.com/Saransh123344/tomato-live/internal/dispatch"
 	"github.com/Saransh123344/tomato-live/internal/location"
 	"github.com/Saransh123344/tomato-live/internal/order"
 	"github.com/Saransh123344/tomato-live/internal/payment"
@@ -76,6 +77,9 @@ func main() {
 	locationSvc := location.NewService(rdb, nil)
 	locationSvc.StartSweeper(ctx)
 
+	dispatchSvc := dispatch.NewService(pool, locationSvc, nil)
+	dispatchSvc.StartWorkers(ctx)
+
 	healthCheck := func(reqCtx context.Context) error {
 		checkCtx, cancel := context.WithTimeout(reqCtx, 2*time.Second)
 		defer cancel()
@@ -87,7 +91,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           newRouter(healthCheck, jwtMgr, authHandler, orderHandler, paymentHandler, locationSvc, webDist, openapiPath),
+		Handler:           newRouter(healthCheck, jwtMgr, authHandler, orderHandler, paymentHandler, locationSvc, dispatchSvc, webDist, openapiPath),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      0,
 		IdleTimeout:       60 * time.Second,
@@ -162,6 +166,7 @@ func newRouter(
 	orderHandler *order.Handler,
 	paymentHandler *payment.Handler,
 	locationSvc *location.Service,
+	dispatchSvc *dispatch.Service,
 	webDist string,
 	openapiPath string,
 ) http.Handler {
@@ -218,6 +223,10 @@ func newRouter(
 				}
 				if locationSvc != nil {
 					r.With(auth.RequireSelfRider).Post("/riders/{id}/location", locationSvc.UpdateLocation)
+				}
+				if dispatchSvc != nil {
+					r.With(auth.RequireSelfRider).Get("/riders/{id}/offers", dispatchSvc.ListRiderOffers)
+					r.With(auth.RequireSelfRider).Post("/riders/{id}/offers/{offerId}/accept", dispatchSvc.AcceptOffer)
 				}
 			})
 		}
