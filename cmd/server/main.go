@@ -41,12 +41,14 @@ func main() {
 	dbURL := os.Getenv("DATABASE_URL")
 	redisAddr := envOr("REDIS_ADDR", "localhost:6379")
 	webDist := envOr("WEB_DIST_DIR", "./web/dist")
-	migrationsDir := envOr("MIGRATIONS_DIR", "./migrations")
+	migrationsDir := envOr("MIGRATIONS_DIR", "./migrations") 
 	openapiPath := envOr("OPENAPI_PATH", "./openapi.yaml")
 	jwtSecret := envOr("JWT_SECRET", "dev-only-jwt-secret-change-me")
 	webhookSecret := envOr("WEBHOOK_SECRET", "whsec_aiopen_r2_test")
-	geminiKey := os.Getenv("GEMINI_API_KEY")
-	geminiModel := envOr("GEMINI_MODEL", "gemini-2.5-flash")
+	llmBaseURL := envOr("LLM_BASE_URL", "https://models.github.ai/inference")
+	llmAPIKey := envOr("LLM_API_KEY", os.Getenv("GEMINI_API_KEY"))
+	llmModel := envOr("LLM_MODEL", "openai/gpt-4o-mini")
+
 	evalEnabled := strings.EqualFold(os.Getenv("EVAL_ENABLED"), "true")
 
 	if err := runMigrations(dbURL, migrationsDir); err != nil {
@@ -92,7 +94,7 @@ func main() {
 	dispatchSvc := dispatch.NewService(pool, locationSvc, rtHub.OnRiderAssigned)
 	dispatchSvc.StartWorkers(ctx)
 
-	aiSvc := ai.NewService(pool, rtHub, geminiKey, geminiModel)
+	aiSvc := ai.NewService(pool, rtHub, llmBaseURL, llmAPIKey, llmModel)
 
 	healthCheck := func(reqCtx context.Context) error {
 		checkCtx, cancel := context.WithTimeout(reqCtx, 2*time.Second)

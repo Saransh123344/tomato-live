@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -78,23 +79,29 @@ func ClassifyDelayStatus(status string, paid bool, riderAssigned bool, expiredOf
 }
 
 type Service struct {
-	pool   *pgxpool.Pool
-	hub    *realtime.Hub
-	apiKey string
-	model  string
-	client *http.Client
+	pool    *pgxpool.Pool
+	hub     *realtime.Hub
+	baseURL string
+	apiKey  string
+	model   string
+	client  *http.Client
 }
 
-func NewService(pool *pgxpool.Pool, hub *realtime.Hub, apiKey, model string) *Service {
+func NewService(pool *pgxpool.Pool, hub *realtime.Hub, baseURL, apiKey, model string) *Service {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if baseURL == "" {
+		baseURL = "https://models.github.ai/inference"
+	}
 	if strings.TrimSpace(model) == "" {
-		model = "gemini-2.5-flash"
+		model = "openai/gpt-4o-mini"
 	}
 	return &Service{
-		pool:   pool,
-		hub:    hub,
-		apiKey: strings.TrimSpace(apiKey),
-		model:  model,
-		client: &http.Client{Timeout: 12 * time.Second},
+		pool:    pool,
+		hub:     hub,
+		baseURL: baseURL,
+		apiKey:  strings.TrimSpace(apiKey),
+		model:   strings.TrimSpace(model),
+		client:  &http.Client{Timeout: 15 * time.Second},
 	}
 }
 
@@ -116,7 +123,6 @@ func (s *Service) AskSupport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Default to the caller's latest order if order_id was omitted.
 	orderID := strings.TrimSpace(req.OrderID)
 	if orderID == "" {
 		err := s.pool.QueryRow(r.Context(),
@@ -146,10 +152,15 @@ func (s *Service) AskSupport(w http.ResponseWriter, r *http.Request) {
 
 	toolsUsed := []string{"get_order", "get_order_timeline", "get_eta"}
 	answer := ""
+	source := "fallback"
 
 	if s.apiKey != "" {
-		if llmAns, used, err := s.askGeminiWithTools(r.Context(), claims, orderID, req.Question); err == nil && llmAns != "" {
+		llmAns, used, err := s.askLLMWithTools(r.Context(), claims, orderID, req.Question)
+		if err != nil {
+			slog.Warn("llm support fallback", "order_id", orderID, "model", s.model, "err", err)
+		} else if llmAns != "" {
 			answer = llmAns
+			source = "llm"
 			if len(used) > 0 {
 				toolsUsed = used
 			}
@@ -167,6 +178,7 @@ func (s *Service) AskSupport(w http.ResponseWriter, r *http.Request) {
 		"delay_reason": delay.Reason,
 		"delay_detail": delay.Detail,
 		"answer":       answer,
+		"source":       source,
 		"tools_used":   toolsUsed,
 		"timeline":     timelineData,
 	})
@@ -348,50 +360,57 @@ func buildGroundedFallback(question string, orderData, etaData map[string]any, d
 		delay.OrderID, status, etaMin, delay.Detail)
 }
 
-// askGeminiWithTools executes a real Gemini function-calling loop (up to 3 turns) using strictly scoped tools.
-func (s *Service) askGeminiWithTools(ctx context.Context, claims *auth.Claims, orderID, question string) (string, []string, error) {
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", s.model, s.apiKey)
+// askLLMWithTools runs an OpenAI-compatible function-calling loop (works with GitHub Models, OpenRouter, Groq).
+func (s *Service) askLLMWithTools(ctx context.Context, claims *auth.Claims, orderID, question string) (string, []string, error) {
+	url := s.baseURL + "/chat/completions"
 
 	toolsSpec := []map[string]any{
 		{
-			"functionDeclarations": []map[string]any{
-				{
-					"name":        "get_order",
-					"description": "Fetch the real-time status, payment state, and rider assignment for the user's order.",
-					"parameters": map[string]any{
-						"type":       "OBJECT",
-						"properties": map[string]any{"order_id": map[string]any{"type": "STRING"}},
-						"required":   []string{"order_id"},
-					},
+			"type": "function",
+			"function": map[string]any{
+				"name":        "get_order",
+				"description": "Fetch the real-time status, payment state, and rider assignment for the user's order.",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"order_id": map[string]any{"type": "string"}},
+					"required":   []string{"order_id"},
 				},
-				{
-					"name":        "get_order_timeline",
-					"description": "Fetch the chronological status transition events for the order.",
-					"parameters": map[string]any{
-						"type":       "OBJECT",
-						"properties": map[string]any{"order_id": map[string]any{"type": "STRING"}},
-						"required":   []string{"order_id"},
-					},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "get_order_timeline",
+				"description": "Fetch the chronological status transition events for the order.",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"order_id": map[string]any{"type": "string"}},
+					"required":   []string{"order_id"},
 				},
-				{
-					"name":        "get_eta",
-					"description": "Fetch the live ETA in seconds and rider coordinates for the order.",
-					"parameters": map[string]any{
-						"type":       "OBJECT",
-						"properties": map[string]any{"order_id": map[string]any{"type": "STRING"}},
-						"required":   []string{"order_id"},
-					},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "get_eta",
+				"description": "Fetch the live ETA in seconds and rider coordinates for the order.",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"order_id": map[string]any{"type": "string"}},
+					"required":   []string{"order_id"},
 				},
 			},
 		},
 	}
 
-	contents := []map[string]any{
-		{
-			"role": "user",
-			"parts": []map[string]any{
-				{"text": fmt.Sprintf("Order ID: %s\nCustomer question: %s", orderID, question)},
-			},
+	messages := []any{
+		map[string]any{
+			"role":    "system",
+			"content": "You are Tomato Live support. Always call get_order, get_eta, and/or get_order_timeline before answering. Never invent a status, ETA, or rider location. Keep answers concise (1-3 sentences) and include the exact order status (e.g. PICKED_UP).",
+		},
+		map[string]any{
+			"role":    "user",
+			"content": fmt.Sprintf("Order ID: %s\nCustomer question: %s", orderID, question),
 		},
 	}
 
@@ -399,12 +418,8 @@ func (s *Service) askGeminiWithTools(ctx context.Context, claims *auth.Claims, o
 
 	for step := 0; step < 3; step++ {
 		payload := map[string]any{
-			"systemInstruction": map[string]any{
-				"parts": []map[string]any{
-					{"text": "You are Tomato Live support. Always call get_order, get_eta, and/or get_order_timeline before answering. Never invent a status, ETA, or rider location. Keep answers concise (1-3 sentences) and cite exact status."},
-				},
-			},
-			"contents": contents,
+			"model":    s.model,
+			"messages": messages,
 			"tools":    toolsSpec,
 		}
 		body, _ := json.Marshal(payload)
@@ -414,6 +429,7 @@ func (s *Service) askGeminiWithTools(ctx context.Context, claims *auth.Claims, o
 			return "", used, err
 		}
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+s.apiKey)
 
 		resp, err := s.client.Do(req)
 		if err != nil {
@@ -422,70 +438,59 @@ func (s *Service) askGeminiWithTools(ctx context.Context, claims *auth.Claims, o
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return "", used, fmt.Errorf("gemini status %d", resp.StatusCode)
+			return "", used, fmt.Errorf("llm status %d: %s", resp.StatusCode, string(raw))
 		}
 
 		var parsed struct {
-			Candidates []struct {
-				Content struct {
-					Parts []struct {
-						Text         string `json:"text"`
-						FunctionCall *struct {
-							Name string         `json:"name"`
-							Args map[string]any `json:"args"`
-						} `json:"functionCall"`
-					} `json:"parts"`
-				} `json:"content"`
-			} `json:"candidates"`
+			Choices []struct {
+				Message struct {
+					Role      string `json:"role"`
+					Content   string `json:"content"`
+					ToolCalls []struct {
+						ID       string `json:"id"`
+						Type     string `json:"type"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"message"`
+			} `json:"choices"`
 		}
-		if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Candidates) == 0 {
-			return "", used, errors.New("empty gemini response")
+		if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
+			return "", used, errors.New("empty llm response")
 		}
 
-		parts := parsed.Candidates[0].Content.Parts
-		var fnParts []map[string]any
-		var modelParts []map[string]any
-		var textOut strings.Builder
+		msg := parsed.Choices[0].Message
+		if len(msg.ToolCalls) == 0 {
+			return strings.TrimSpace(msg.Content), used, nil
+		}
 
-		for _, p := range parts {
-			if p.Text != "" {
-				textOut.WriteString(p.Text)
+		messages = append(messages, msg)
+
+		for _, tc := range msg.ToolCalls {
+			used = append(used, tc.Function.Name)
+
+			// Pin strictly to the verified orderID so the model cannot pivot to another order.
+			var result any
+			switch tc.Function.Name {
+			case "get_order":
+				data, _, _ := s.toolGetOrder(ctx, claims, orderID)
+				result = data
+			case "get_order_timeline":
+				result = map[string]any{"events": s.toolGetTimeline(ctx, orderID)}
+			case "get_eta":
+				result = s.toolGetETA(ctx, orderID)
+			default:
+				result = map[string]any{"error": "unknown tool"}
 			}
-			if p.FunctionCall != nil {
-				modelParts = append(modelParts, map[string]any{"functionCall": p.FunctionCall})
-				used = append(used, p.FunctionCall.Name)
-
-				// Always pin to the verified orderID so the model cannot pivot to another order.
-				var result any
-				switch p.FunctionCall.Name {
-				case "get_order":
-					data, _, _ := s.toolGetOrder(ctx, claims, orderID)
-					result = data
-				case "get_order_timeline":
-					result = map[string]any{"events": s.toolGetTimeline(ctx, orderID)}
-				case "get_eta":
-					result = s.toolGetETA(ctx, orderID)
-				default:
-					result = map[string]any{"error": "unknown tool"}
-				}
-
-				fnParts = append(fnParts, map[string]any{
-					"functionResponse": map[string]any{
-						"name":     p.FunctionCall.Name,
-						"response": result,
-					},
-				})
-			}
+			resBytes, _ := json.Marshal(result)
+			messages = append(messages, map[string]any{
+				"role":         "tool",
+				"tool_call_id": tc.ID,
+				"content":      string(resBytes),
+			})
 		}
-
-		if len(fnParts) == 0 {
-			return strings.TrimSpace(textOut.String()), used, nil
-		}
-
-		contents = append(contents,
-			map[string]any{"role": "model", "parts": modelParts},
-			map[string]any{"role": "user", "parts": fnParts},
-		)
 	}
 
 	return "", used, errors.New("max tool turns reached")
