@@ -22,6 +22,9 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Saransh123344/tomato-live/internal/auth"
+	"github.com/Saransh123344/tomato-live/internal/location"
+	"github.com/Saransh123344/tomato-live/internal/order"
+	"github.com/Saransh123344/tomato-live/internal/payment"
 )
 
 func main() {
@@ -38,6 +41,7 @@ func main() {
 	migrationsDir := envOr("MIGRATIONS_DIR", "./migrations")
 	openapiPath := envOr("OPENAPI_PATH", "./openapi.yaml")
 	jwtSecret := envOr("JWT_SECRET", "dev-only-jwt-secret-change-me")
+	webhookSecret := envOr("WEBHOOK_SECRET", "whsec_aiopen_r2_test")
 	evalEnabled := strings.EqualFold(os.Getenv("EVAL_ENABLED"), "true")
 
 	if err := runMigrations(dbURL, migrationsDir); err != nil {
@@ -67,6 +71,10 @@ func main() {
 
 	jwtMgr := auth.NewJWTManager(jwtSecret)
 	authHandler := auth.NewHandler(pool, rdb, jwtMgr, evalEnabled)
+	orderHandler := order.NewHandler(pool, nil)
+	paymentHandler := payment.NewHandler(pool, webhookSecret)
+	locationSvc := location.NewService(rdb, nil)
+	locationSvc.StartSweeper(ctx)
 
 	healthCheck := func(reqCtx context.Context) error {
 		checkCtx, cancel := context.WithTimeout(reqCtx, 2*time.Second)
@@ -79,9 +87,9 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           newRouter(healthCheck, jwtMgr, authHandler, webDist, openapiPath),
+		Handler:           newRouter(healthCheck, jwtMgr, authHandler, orderHandler, paymentHandler, locationSvc, webDist, openapiPath),
 		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      0, // keep 0 for long-lived SSE streams
+		WriteTimeout:      0,
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -151,6 +159,9 @@ func newRouter(
 	healthCheck func(context.Context) error,
 	jwtMgr *auth.JWTManager,
 	authHandler *auth.Handler,
+	orderHandler *order.Handler,
+	paymentHandler *payment.Handler,
+	locationSvc *location.Service,
 	webDist string,
 	openapiPath string,
 ) http.Handler {
@@ -189,10 +200,25 @@ func newRouter(
 			r.Post("/auth/register", authHandler.Register)
 			r.Post("/auth/login", authHandler.Login)
 			r.Post("/eval/actors", authHandler.EvalActors)
+		}
+		if paymentHandler != nil {
+			r.Post("/payments/webhook", paymentHandler.Webhook)
+		}
 
+		if jwtMgr != nil {
 			r.Group(func(r chi.Router) {
 				r.Use(jwtMgr.Authenticate)
-				r.Get("/auth/me", authHandler.Me)
+				if authHandler != nil {
+					r.Get("/auth/me", authHandler.Me)
+				}
+				if orderHandler != nil {
+					r.With(auth.RequireRoles(auth.RoleCustomer)).Post("/orders", orderHandler.Create)
+					r.Get("/orders/{id}", orderHandler.Get)
+					r.Post("/orders/{id}/status", orderHandler.UpdateStatus)
+				}
+				if locationSvc != nil {
+					r.With(auth.RequireSelfRider).Post("/riders/{id}/location", locationSvc.UpdateLocation)
+				}
 			})
 		}
 

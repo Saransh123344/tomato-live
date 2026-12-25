@@ -48,3 +48,33 @@ paths:
       summary: Bulk create test actors (requires EVAL_ENABLED=true)
       responses:
         "200": { description: Actors and JWTs }
+  /api/orders:
+    post:
+      summary: Create order (requires Idempotency-Key header)
+      security: [{ bearerAuth: [] }]
+      responses:
+        "201": { description: Order created }
+  /api/orders/{id}:
+    get:
+      summary: Get order by ID
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200": { description: Order details }
+  /api/orders/{id}/status:
+    post:
+      summary: Transition order status (PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED / CANCELLED)
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200": { description: Updated order }
+  /api/payments/webhook:
+    post:
+      summary: Signed payment provider webhook (HMAC-SHA256 in X-Signature)
+      responses:
+        "200": { description: Webhook processed }
+  /api/riders/{id}/location:
+    post:
+      summary: Ingest rider GPS ping into Redis GEO
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200": { description: Location updated }
+
