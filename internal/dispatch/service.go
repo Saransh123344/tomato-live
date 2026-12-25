@@ -107,6 +107,7 @@ func (s *Service) ProcessOneJob(ctx context.Context) (bool, error) {
 		payload  []byte
 		attempts int
 	)
+	
 	err = tx.QueryRow(ctx,
 		`SELECT id, kind, order_id, payload, attempts
 		 FROM jobs
@@ -115,6 +116,7 @@ func (s *Service) ProcessOneJob(ctx context.Context) (bool, error) {
 		 FOR UPDATE SKIP LOCKED
 		 LIMIT 1`,
 	).Scan(&jobID, &kind, &orderID, &payload, &attempts)
+	
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
@@ -146,10 +148,11 @@ func (s *Service) handleDispatch(ctx context.Context, tx pgx.Tx, jobID int64, or
 	// 1. Lock order first (strict lock order: order -> offer -> rider).
 	var status, restaurantID string
 	var riderID *string
+	var dropLat, dropLng float64
 	err := tx.QueryRow(ctx,
-		`SELECT status, restaurant_id, rider_id FROM orders WHERE id = $1 FOR UPDATE`,
+		`SELECT status, restaurant_id, rider_id, drop_lat, drop_lng FROM orders WHERE id = $1 FOR UPDATE`,
 		orderID,
-	).Scan(&status, &restaurantID, &riderID)
+	).Scan(&status, &restaurantID, &riderID, &dropLat, &dropLng)
 	if err != nil {
 		_, _ = tx.Exec(ctx, `UPDATE jobs SET status = 'DONE' WHERE id = $1`, jobID)
 		return nil
@@ -199,8 +202,15 @@ func (s *Service) handleDispatch(ctx context.Context, tx pgx.Tx, jobID int64, or
 	}
 	rows.Close()
 
-	// Find nearest online riders in Redis GEO (expand radius 10 km -> 50 km if needed).
-	candidates, err := s.loc.NearestRiders(ctx, restLat, restLng, 10, 250)
+	// Surge-aware search radius: widen radius under surge to capture more candidates.
+	surge, _ := s.GetSurgeStatus(ctx)
+	initialRadiusKm := 10.0
+	if surge.Multiplier >= 1.25 {
+		initialRadiusKm = 20.0
+	}
+
+	// Find nearest online riders in Redis GEO (expand to 50 km if none found).
+	candidates, err := s.loc.NearestRiders(ctx, restLat, restLng, initialRadiusKm, 250)
 	if err != nil {
 		return err
 	}
@@ -211,16 +221,19 @@ func (s *Service) handleDispatch(ctx context.Context, tx pgx.Tx, jobID int64, or
 		}
 	}
 
+	// Rank candidates using distance, route-compatible 2-order batching, and surge priority.
+	ranked := s.rankCandidates(ctx, tx, candidates, restLat, restLng, dropLat, dropLng, surge.Multiplier)
+
 	// First pass: prefer riders not previously expired on this order; second pass: fallback if none left.
 	chosenRider := ""
 	for pass := 0; pass < 2 && chosenRider == ""; pass++ {
-		for _, cand := range candidates {
+		for _, cand := range ranked {
 			if pass == 0 {
-				if _, skip := excluded[cand.Name]; skip {
+				if _, skip := excluded[cand.riderID]; skip {
 					continue
 				}
 			} else {
-				if _, wasExcluded := excluded[cand.Name]; !wasExcluded {
+				if _, wasExcluded := excluded[cand.riderID]; !wasExcluded {
 					continue
 				}
 			}
@@ -231,7 +244,7 @@ func (s *Service) handleDispatch(ctx context.Context, tx pgx.Tx, jobID int64, or
 				`UPDATE riders SET load = load + 1
 				 WHERE user_id = $1 AND load < capacity
 				 RETURNING user_id`,
-				cand.Name,
+				cand.riderID,
 			).Scan(&reserved)
 			if err == nil && reserved != "" {
 				chosenRider = reserved

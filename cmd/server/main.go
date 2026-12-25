@@ -27,6 +27,7 @@ import (
 	"github.com/Saransh123344/tomato-live/internal/location"
 	"github.com/Saransh123344/tomato-live/internal/order"
 	"github.com/Saransh123344/tomato-live/internal/payment"
+	"github.com/Saransh123344/tomato-live/internal/ratelimit"
 	"github.com/Saransh123344/tomato-live/internal/realtime"
 )
 
@@ -41,7 +42,7 @@ func main() {
 	dbURL := os.Getenv("DATABASE_URL")
 	redisAddr := envOr("REDIS_ADDR", "localhost:6379")
 	webDist := envOr("WEB_DIST_DIR", "./web/dist")
-	migrationsDir := envOr("MIGRATIONS_DIR", "./migrations") 
+	migrationsDir := envOr("MIGRATIONS_DIR", "./migrations")
 	openapiPath := envOr("OPENAPI_PATH", "./openapi.yaml")
 	jwtSecret := envOr("JWT_SECRET", "dev-only-jwt-secret-change-me")
 	webhookSecret := envOr("WEBHOOK_SECRET", "whsec_aiopen_r2_test")
@@ -76,6 +77,7 @@ func main() {
 	})
 	defer rdb.Close()
 
+	limiter := ratelimit.New(rdb)
 	jwtMgr := auth.NewJWTManager(jwtSecret)
 	authHandler := auth.NewHandler(pool, rdb, jwtMgr, evalEnabled)
 	paymentHandler := payment.NewHandler(pool, webhookSecret)
@@ -107,7 +109,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           newRouter(healthCheck, jwtMgr, authHandler, orderHandler, paymentHandler, locationSvc, dispatchSvc, rtHub, aiSvc, webDist, openapiPath),
+		Handler:           newRouter(healthCheck, limiter, jwtMgr, authHandler, orderHandler, paymentHandler, locationSvc, dispatchSvc, rtHub, aiSvc, webDist, openapiPath),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      0,
 		IdleTimeout:       60 * time.Second,
@@ -177,6 +179,7 @@ func newDBPool(ctx context.Context, dbURL string) (*pgxpool.Pool, error) {
 
 func newRouter(
 	healthCheck func(context.Context) error,
+	limiter *ratelimit.Limiter,
 	jwtMgr *auth.JWTManager,
 	authHandler *auth.Handler,
 	orderHandler *order.Handler,
@@ -220,8 +223,8 @@ func newRouter(
 
 	r.Route("/api", func(r chi.Router) {
 		if authHandler != nil {
-			r.Post("/auth/register", authHandler.Register)
-			r.Post("/auth/login", authHandler.Login)
+			r.With(limiter.PerIP("auth", 60, time.Minute)).Post("/auth/register", authHandler.Register)
+			r.With(limiter.PerIP("auth", 60, time.Minute)).Post("/auth/login", authHandler.Login)
 			r.Post("/eval/actors", authHandler.EvalActors)
 		}
 		if paymentHandler != nil {
@@ -231,6 +234,8 @@ func newRouter(
 		if jwtMgr != nil {
 			r.Group(func(r chi.Router) {
 				r.Use(jwtMgr.Authenticate)
+				r.Use(limiter.PerUser("api", 180, time.Minute))
+
 				if authHandler != nil {
 					r.Get("/auth/me", authHandler.Me)
 				}
@@ -242,8 +247,6 @@ func newRouter(
 					r.Get("/orders/{id}", orderHandler.Get)
 					r.Post("/orders/{id}/status", orderHandler.UpdateStatus)
 				}
-
-
 				if rtHub != nil {
 					r.Get("/orders/{id}/track", rtHub.TrackOrder)
 				}
@@ -253,6 +256,7 @@ func newRouter(
 				if dispatchSvc != nil {
 					r.With(auth.RequireSelfRider).Get("/riders/{id}/offers", dispatchSvc.ListRiderOffers)
 					r.With(auth.RequireSelfRider).Post("/riders/{id}/offers/{offerId}/accept", dispatchSvc.AcceptOffer)
+					r.With(auth.RequireRoles(auth.RoleAdmin)).Get("/ops/surge", dispatchSvc.OpsSurge)
 				}
 				if aiSvc != nil {
 					r.Post("/support/ask", aiSvc.AskSupport)

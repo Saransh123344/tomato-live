@@ -493,5 +493,38 @@ func (s *Service) askLLMWithTools(ctx context.Context, claims *auth.Claims, orde
 		}
 	}
 
+	// Final synthesis turn without tools so free-tier models cannot loop forever on tool calls.
+	messages = append(messages, map[string]any{
+		"role":    "user",
+		"content": "Using only the tool results already gathered above, provide a concise, grounded final answer now.",
+	})
+	finalBody, _ := json.Marshal(map[string]any{
+		"model":    s.model,
+		"messages": messages,
+	})
+	if finalReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(finalBody)); err == nil {
+		finalReq.Header.Set("Content-Type", "application/json")
+		finalReq.Header.Set("Authorization", "Bearer "+s.apiKey)
+		if finalResp, err := s.client.Do(finalReq); err == nil {
+			raw, _ := io.ReadAll(io.LimitReader(finalResp.Body, 1<<20))
+			finalResp.Body.Close()
+			if finalResp.StatusCode == http.StatusOK {
+				var parsed struct {
+					Choices []struct {
+						Message struct {
+							Content string `json:"content"`
+						} `json:"message"`
+					} `json:"choices"`
+				}
+				if err := json.Unmarshal(raw, &parsed); err == nil && len(parsed.Choices) > 0 {
+					if ans := strings.TrimSpace(parsed.Choices[0].Message.Content); ans != "" {
+						return ans, used, nil
+					}
+				}
+			}
+		}
+	}
+
 	return "", used, errors.New("max tool turns reached")
+
 }
