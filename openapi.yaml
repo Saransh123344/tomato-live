@@ -187,7 +187,7 @@ paths:
                 lng: { type: number, example: 77.2095 }
       responses:
         "200": { description: Location updated }
-    /api/riders/{id}/offers:
+  /api/riders/{id}/offers:
     get:
       summary: List active pending dispatch offers for a rider
       security: [{ bearerAuth: [] }]
@@ -213,7 +213,7 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: Offer accepted and rider assigned }
-    /api/orders/{id}/track:
+  /api/orders/{id}/track:
     get:
       summary: Real-time SSE tracking stream (rider coordinates, status, and live ETA)
       security: [{ bearerAuth: [] }]

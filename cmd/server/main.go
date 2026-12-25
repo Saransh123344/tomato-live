@@ -235,10 +235,15 @@ func newRouter(
 					r.Get("/auth/me", authHandler.Me)
 				}
 				if orderHandler != nil {
+					r.Get("/restaurants", orderHandler.ListRestaurants)
+					r.Get("/orders", orderHandler.List)
 					r.With(auth.RequireRoles(auth.RoleCustomer)).Post("/orders", orderHandler.Create)
+					r.With(auth.RequireRoles(auth.RoleCustomer, auth.RoleAdmin)).Post("/orders/{id}/pay", orderHandler.Pay)
 					r.Get("/orders/{id}", orderHandler.Get)
 					r.Post("/orders/{id}/status", orderHandler.UpdateStatus)
 				}
+
+
 				if rtHub != nil {
 					r.Get("/orders/{id}/track", rtHub.TrackOrder)
 				}
